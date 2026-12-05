@@ -2,26 +2,66 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <title>360 Photo Cam Lite</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="theme-color" content="#0c0e12" />
+    <title>360 Photo Cam</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <div id="app">
-      <!-- Top Navigation Bar -->
+      <!-- SPLASH / GUIDE OVERLAY -->
+      <div id="guide-overlay" class="overlay-screen hidden">
+        <div class="guide-card">
+          <div class="guide-badge">360° CAPTURE GUIDE</div>
+          <h2>Capture Full 360° Photospheres</h2>
+          <ul class="guide-steps">
+            <li><strong>1. Stand in one spot</strong> — Pivot your phone around the camera lens.</li>
+            <li><strong>2. Align the dots</strong> — Hold steady inside the green ring to auto-capture each tile.</li>
+            <li><strong>3. Floor &amp; Sky</strong> — Tilt up for sky and step aside slightly for floor tiles.</li>
+            <li><strong>4. Pin 3D Comments</strong> — Long-press anywhere in the viewer to drop spatial notes.</li>
+          </ul>
+          <button id="btn-start-app" class="btn-primary btn-full">Got It — Start Capturing</button>
+        </div>
+      </div>
+
+      <!-- STITCHING OVERLAY -->
+      <div id="stitching-overlay" class="overlay-screen hidden">
+        <div class="stitching-card">
+          <div class="spinner-ring"></div>
+          <h3>Stitching 360° Photosphere...</h3>
+          <p id="stitching-sub">Blending equirectangular projection</p>
+        </div>
+      </div>
+
+      <!-- TOP BAR -->
       <header class="topbar">
         <div class="brand">
           <span class="brand-dot"></span>
-          <span>360 Photo Cam <small>Lite</small></span>
+          <span>360 Photo Cam</span>
         </div>
-        <nav class="tabs">
-          <button class="tab-btn active" data-view="capture">Capture</button>
-          <button class="tab-btn" data-view="viewer">Viewer</button>
-          <button class="tab-btn" data-view="gallery">Gallery <span id="gallery-count" class="badge">0</span></button>
-        </nav>
+        <div class="topbar-right">
+          <span id="unlocks-pill" class="pill accent-pill">2 Free Unlocks</span>
+          <button id="btn-open-guide" class="icon-btn" title="Capture Guide">?</button>
+        </div>
       </header>
 
-      <!-- CAPTURE VIEW -->
+      <!-- TAB 1: MY 360s (GALLERY) -->
+      <main id="view-gallery" class="view">
+        <div class="page-scroll">
+          <div class="section-head">
+            <div>
+              <h2>My 360° Photos</h2>
+              <p class="muted">Tap to view in 3D, rename, pin comments, or share</p>
+            </div>
+            <input id="gallery-search" type="search" class="search-input" placeholder="Search captures..." />
+          </div>
+          <div id="gallery-grid" class="gallery-grid"></div>
+        </div>
+      </main>
+
+      <!-- TAB 2: CAPTURE -->
       <main id="view-capture" class="view active">
         <div class="camera-stage">
           <video id="camera-video" autoplay playsinline muted></video>
@@ -29,72 +69,241 @@
           <canvas id="guidance-overlay"></canvas>
 
           <div class="capture-hud-top">
-            <div class="pill" id="sensor-status">Orientation: Drag or Gyro</div>
-            <div class="pill" id="capture-progress-text">0 / 10 tiles</div>
+            <div class="pill" id="sensor-status">Drag or Enable Gyro to aim</div>
+            <div class="pill" id="capture-progress-text">0 / 14 targets</div>
+          </div>
+
+          <div id="capture-tip-banner" class="tip-banner hidden">
+            Step aside and hold your phone flat for bottom captures.
+          </div>
+
+          <div class="capture-actions-extra">
+            <button id="btn-undo-tile" class="btn-ghost" disabled>Undo</button>
+            <button id="btn-reset-capture" class="btn-ghost">Reset</button>
+            <button id="btn-demo-pano" class="btn-ghost">Demo 360°</button>
           </div>
 
           <div class="capture-hud-bottom">
-            <button id="btn-enable-gyro" class="btn-secondary">Enable Gyro</button>
+            <button id="btn-enable-gyro" class="btn-secondary">Gyro: Off</button>
             <button id="btn-capture-tile" class="btn-capture" title="Capture Tile">
               <span class="btn-capture-inner"></span>
             </button>
             <button id="btn-stitch" class="btn-primary" disabled>Stitch 360°</button>
           </div>
+        </div>
+      </main>
 
-          <div class="capture-actions-extra">
-            <button id="btn-reset-capture" class="btn-ghost">Reset</button>
-            <button id="btn-demo-pano" class="btn-ghost">Generate Demo 360°</button>
+      <!-- TAB 3: EXPLORE / SHOWCASE -->
+      <main id="view-explore" class="view">
+        <div class="explore-layout">
+          <div id="explore-map" class="explore-map"></div>
+          <div class="explore-list-wrap">
+            <div class="explore-list-head">
+              <h3>Showcase Worldwide</h3>
+              <span class="muted" id="explore-count">0 locations</span>
+            </div>
+            <div id="explore-list" class="explore-list"></div>
           </div>
         </div>
       </main>
 
-      <!-- VIEWER VIEW -->
-      <main id="view-viewer" class="view">
+      <!-- TAB 4: PROFILE / ACCOUNT -->
+      <main id="view-profile" class="view">
+        <div class="page-scroll">
+          <div class="profile-card">
+            <div class="avatar-circle" id="profile-avatar">G</div>
+            <div>
+              <h3 id="profile-name">Guest User</h3>
+              <p class="muted" id="profile-sub">Local storage mode • Sign in locally to unlock downloads</p>
+            </div>
+            <button id="btn-auth-toggle" class="btn-primary">Sign In</button>
+          </div>
+
+          <div class="stats-row">
+            <div class="stat-box">
+              <strong id="stat-captures">0</strong>
+              <span>Captures</span>
+            </div>
+            <div class="stat-box">
+              <strong id="stat-pins">0</strong>
+              <span>3D Pins</span>
+            </div>
+            <div class="stat-box">
+              <strong id="stat-unlocks">2</strong>
+              <span>Unlocks Left</span>
+            </div>
+          </div>
+
+          <div class="settings-list">
+            <button id="btn-open-paywall" class="settings-item">
+              <span>Unlimited 360° Captures &amp; Watermark Removal</span>
+              <span class="accent-text">Pro →</span>
+            </button>
+            <button id="btn-open-feedback" class="settings-item">
+              <span>Send Feedback</span>
+              <span class="muted">→</span>
+            </button>
+            <button id="btn-clear-storage" class="settings-item danger-text">
+              <span>Clear Local Captures</span>
+              <span>Reset</span>
+            </button>
+          </div>
+        </div>
+      </main>
+
+      <!-- FULLSCREEN 3D VIEWER SCREEN -->
+      <div id="viewer-screen" class="viewer-screen hidden">
         <div id="viewer-container">
           <div id="marker-layer"></div>
           <div id="longpress-ripple" class="longpress-ripple"></div>
+          <div id="viewer-watermark" class="viewer-watermark">360 PHOTO CAM</div>
 
           <div class="viewer-hud-top">
-            <span id="viewer-title" class="pill">No Panorama Loaded</span>
-            <span class="pill hint">Double-click or long-press to pin a comment</span>
+            <button id="btn-close-viewer" class="btn-secondary">← Back</button>
+            <div class="viewer-title-wrap">
+              <span id="viewer-title" class="pill">Photosphere</span>
+              <span id="viewer-location-pill" class="pill hidden">📍 Location</span>
+            </div>
+            <button id="btn-viewer-actions" class="btn-secondary">•••</button>
+          </div>
+
+          <div class="viewer-hint-bar">
+            <span class="pill hint">Long-press or double-click to pin a 3D comment</span>
           </div>
 
           <div class="viewer-hud-bottom">
-            <button id="btn-autorotate" class="btn-secondary">Auto-Rotate: Off</button>
-            <button id="btn-viewer-gyro" class="btn-secondary">Gyro: Off</button>
-            <button id="btn-toggle-pins" class="btn-secondary">Pins: On</button>
-            <button id="btn-download-pano" class="btn-primary">Download JPG</button>
+            <button id="btn-autorotate" class="btn-secondary">▶ Rotate</button>
+            <button id="btn-viewer-gyro" class="btn-secondary">🧭 Gyro</button>
+            <button id="btn-toggle-pins" class="btn-secondary">💬 Pins</button>
+            <button id="btn-comments-drawer" class="btn-secondary">List (<span id="pin-total-count">0</span>)</button>
+            <button id="btn-unlock-or-download" class="btn-primary">Unlock</button>
           </div>
         </div>
-      </main>
+      </div>
 
-      <!-- GALLERY VIEW -->
-      <main id="view-gallery" class="view">
-        <div class="gallery-wrap">
-          <div class="gallery-header">
-            <h2>Saved 360° Photospheres</h2>
-            <p>Stored locally in your browser. Click any item to open in the 3D viewer.</p>
+      <!-- BOTTOM TAB BAR -->
+      <nav class="bottom-nav">
+        <button class="tab-btn" data-view="gallery">
+          <span class="tab-ico">🖼️</span>
+          <span>My 360s</span>
+        </button>
+        <button class="tab-btn active" data-view="capture">
+          <span class="tab-ico">📷</span>
+          <span>Capture</span>
+        </button>
+        <button class="tab-btn" data-view="explore">
+          <span class="tab-ico">🌍</span>
+          <span>Explore</span>
+        </button>
+        <button class="tab-btn" data-view="profile">
+          <span class="tab-ico">👤</span>
+          <span>Profile</span>
+        </button>
+      </nav>
+
+      <!-- MODAL: PHOTO NAME & LOCATION (PhotoNameScreen + LocationPickerModal) -->
+      <div id="name-modal" class="modal hidden">
+        <div class="modal-card">
+          <h3>Name Your 360° Photo</h3>
+          <input id="photo-name-input" type="text" class="text-input" placeholder="e.g. Sunset Overlook" />
+          <div class="location-picker-row">
+            <input id="location-search-input" type="text" class="text-input" placeholder="Search place (OpenStreetMap)..." />
+            <button id="btn-search-location" class="btn-secondary">Search</button>
           </div>
-          <div id="gallery-grid" class="gallery-grid"></div>
+          <div id="location-results" class="location-results hidden"></div>
+          <p id="selected-location-label" class="coords-text">No location selected</p>
+          <label class="checkbox-row">
+            <input id="publish-showcase-check" type="checkbox" checked />
+            <span>Add to Explore Showcase map</span>
+          </label>
+          <div class="modal-actions">
+            <button id="btn-cancel-name" class="btn-ghost">Cancel</button>
+            <button id="btn-save-name" class="btn-primary">Save &amp; View</button>
+          </div>
         </div>
-      </main>
+      </div>
 
-      <!-- COMMENT MODAL -->
+      <!-- MODAL: SPATIAL COMMENT & REPLIES -->
       <div id="comment-modal" class="modal hidden">
         <div class="modal-card">
           <h3 id="comment-modal-title">Add Spatial Comment</h3>
           <p id="comment-coords" class="coords-text"></p>
-          <div id="comment-existing" class="comment-existing hidden"></div>
-          <textarea id="comment-input" rows="3" placeholder="Write a note pinned to this 3D direction..."></textarea>
+          <div id="comment-thread" class="comment-thread hidden"></div>
+          <textarea id="comment-input" rows="3" placeholder="Write a note or reply pinned to this 3D direction..."></textarea>
           <div class="modal-actions">
             <button id="btn-delete-pin" class="btn-danger hidden">Delete Pin</button>
             <button id="btn-cancel-comment" class="btn-ghost">Cancel</button>
-            <button id="btn-save-comment" class="btn-primary">Save Pin</button>
+            <button id="btn-save-comment" class="btn-primary">Save</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: COMMENTS LIST DRAWER (Fly-To) -->
+      <div id="comments-list-modal" class="modal hidden">
+        <div class="modal-card">
+          <h3>Spatial Pins (Tap to Fly-To)</h3>
+          <div id="comments-list-body" class="comments-list-body"></div>
+          <div class="modal-actions">
+            <button id="btn-close-comments-list" class="btn-primary">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: PHOTO ACTIONS (Rename, Maps, Share, Download, Delete) -->
+      <div id="actions-modal" class="modal hidden">
+        <div class="modal-card">
+          <h3>Photosphere Actions</h3>
+          <div class="action-sheet-list">
+            <button id="act-rename" class="settings-item">Rename Photosphere</button>
+            <button id="act-maps" class="settings-item">Open in Google Maps</button>
+            <button id="act-share" class="settings-item">Share Link / Image</button>
+            <button id="act-download" class="settings-item">Download Equirectangular JPG</button>
+            <button id="act-delete" class="settings-item danger-text">Delete Photosphere</button>
+          </div>
+          <div class="modal-actions">
+            <button id="btn-close-actions" class="btn-ghost">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: PRO / UNLOCK PAYWALL -->
+      <div id="paywall-modal" class="modal hidden">
+        <div class="modal-card">
+          <h3>Remove Watermarks</h3>
+          <p class="muted">As a guest or free user, captures show a watermark. Unlock with your free credits or activate local Pro mode.</p>
+          <div class="modal-actions">
+            <button id="btn-close-paywall" class="btn-ghost">Close</button>
+            <button id="btn-use-unlock" class="btn-secondary">Use 1 Unlock</button>
+            <button id="btn-enable-pro" class="btn-primary">Enable Pro (Demo)</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- MODAL: SIGN IN / FEEDBACK -->
+      <div id="auth-modal" class="modal hidden">
+        <div class="modal-card">
+          <h3>Sign In (Local Profile)</h3>
+          <input id="auth-name-input" type="text" class="text-input" placeholder="Your display name" />
+          <div class="modal-actions">
+            <button id="btn-cancel-auth" class="btn-ghost">Cancel</button>
+            <button id="btn-confirm-auth" class="btn-primary">Continue</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="feedback-modal" class="modal hidden">
+        <div class="modal-card">
+          <h3>Send Feedback</h3>
+          <textarea id="feedback-input" rows="3" placeholder="Share feedback or report an issue..."></textarea>
+          <div class="modal-actions">
+            <button id="btn-cancel-feedback" class="btn-ghost">Cancel</button>
+            <button id="btn-send-feedback" class="btn-primary">Send</button>
           </div>
         </div>
       </div>
     </div>
 
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script type="module" src="app.js"></script>
   </body>
 </html>

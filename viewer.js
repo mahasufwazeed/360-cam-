@@ -1,7 +1,7 @@
 import * as THREE from 'https://unpkg.com/three@0.170.0/build/three.module.js';
 
 /**
- * Interactive 360° Equirectangular Viewer with Spatial Comment Pins.
+ * Interactive 360° Equirectangular Viewer with Spatial Comment Pins, Reply Badges, and Fly-To.
  */
 export class SphereViewer {
   constructor(container, markerLayer, rippleEl, callbacks = {}) {
@@ -10,8 +10,10 @@ export class SphereViewer {
     this.rippleEl = rippleEl;
     this.callbacks = callbacks;
 
-    this.yaw = 0; // radians
-    this.pitch = 0; // radians
+    this.yaw = 0;
+    this.pitch = 0;
+    this.targetYaw = null;
+    this.targetPitch = null;
     this.fov = 75;
     this.autorotate = false;
     this.gyroEnabled = false;
@@ -33,7 +35,6 @@ export class SphereViewer {
     const w = this.container.clientWidth || window.innerWidth;
     const h = this.container.clientHeight || window.innerHeight;
     this.camera = new THREE.PerspectiveCamera(this.fov, w / h, 0.1, 1000);
-    this.camera.target = new THREE.Vector3(0, 0, 0);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -41,7 +42,7 @@ export class SphereViewer {
     this.container.prepend(this.renderer.domElement);
 
     const geometry = new THREE.SphereGeometry(500, 64, 40);
-    geometry.scale(-1, 1, 1); // Render inside of sphere
+    geometry.scale(-1, 1, 1);
     this.material = new THREE.MeshBasicMaterial({ color: 0x11161f });
     this.sphere = new THREE.Mesh(geometry, this.material);
     this.scene.add(this.sphere);
@@ -67,7 +68,17 @@ export class SphereViewer {
       const el = document.createElement('div');
       el.className = 'spatial-pin';
       el.dataset.id = pin.id;
-      el.innerHTML = `<div class="pin-dot" title="${this._escape(pin.text)}">💬</div>`;
+      const dot = document.createElement('div');
+      dot.className = 'pin-dot';
+      dot.textContent = '💬';
+      dot.title = pin.text || '';
+      if (pin.replies && pin.replies.length > 0) {
+        const badge = document.createElement('div');
+        badge.className = 'pin-count';
+        badge.textContent = String(pin.replies.length);
+        dot.appendChild(badge);
+      }
+      el.appendChild(dot);
       el.addEventListener('click', (e) => {
         e.stopPropagation();
         this.callbacks.onPinClick?.(pin);
@@ -75,6 +86,11 @@ export class SphereViewer {
       this.markerLayer.appendChild(el);
     }
     this._updatePinPositions();
+  }
+
+  flyTo(yaw, pitch) {
+    this.targetYaw = yaw;
+    this.targetPitch = THREE.MathUtils.clamp(pitch, -Math.PI / 2 + 0.05, Math.PI / 2 - 0.05);
   }
 
   setAutorotate(enabled) {
@@ -109,6 +125,8 @@ export class SphereViewer {
 
     dom.addEventListener('pointerdown', (e) => {
       this.isDragging = true;
+      this.targetYaw = null;
+      this.targetPitch = null;
       this.pointerDownPos = { x: e.clientX, y: e.clientY };
       this.lastPointer = { x: e.clientX, y: e.clientY };
       this._startLongPress(e.clientX, e.clientY);
@@ -225,7 +243,15 @@ export class SphereViewer {
 
   _animate() {
     requestAnimationFrame(() => this._animate());
-    if (this.autorotate && !this.isDragging) {
+
+    if (this.targetYaw !== null && this.targetPitch !== null) {
+      this.yaw += (this.targetYaw - this.yaw) * 0.1;
+      this.pitch += (this.targetPitch - this.pitch) * 0.1;
+      if (Math.abs(this.targetYaw - this.yaw) < 0.01 && Math.abs(this.targetPitch - this.pitch) < 0.01) {
+        this.targetYaw = null;
+        this.targetPitch = null;
+      }
+    } else if (this.autorotate && !this.isDragging) {
       this.yaw += 0.0025;
     }
 
@@ -237,9 +263,5 @@ export class SphereViewer {
     this.camera.lookAt(lookAt);
     this.renderer.render(this.scene, this.camera);
     this._updatePinPositions();
-  }
-
-  _escape(str) {
-    return String(str).replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
   }
 }
