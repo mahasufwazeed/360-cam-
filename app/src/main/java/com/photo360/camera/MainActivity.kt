@@ -3,6 +3,7 @@ package com.photo360.camera
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.Surface
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,15 +19,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
-import com.photo360.camera.camera.CameraEngine
-import com.photo360.camera.camera.CameraFov
-import com.photo360.camera.capture.CaptureSessionController
+import com.photo360.camera.camera.CameraCharacteristicsInfo
+import com.photo360.camera.camera.CameraController
+import com.photo360.camera.capture.SynchronizedCaptureCoordinator
 import com.photo360.camera.sensor.SensorFusionEngine
 import com.photo360.camera.stitching.OpenCVStitchingEngine
+import com.photo360.camera.stitching.PanoramaQualityAnalyzer
+import com.photo360.camera.stitching.PanoramaQualityReport
 import com.photo360.camera.stitching.StitchResult
+import com.photo360.camera.stitching.StitchingProgress
 import com.photo360.camera.ui.CaptureScreen
 import com.photo360.camera.ui.StitchingScreen
 import com.photo360.camera.ui.Viewer360Screen
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -35,9 +40,11 @@ private enum class AppRoute { CAPTURE, STITCHING, VIEWER }
 class MainActivity : ComponentActivity() {
 
     private lateinit var sensorEngine: SensorFusionEngine
-    private lateinit var cameraEngine: CameraEngine
-    private lateinit var sessionController: CaptureSessionController
+    private lateinit var cameraController: CameraController
+    private lateinit var coordinator: SynchronizedCaptureCoordinator
     private val stitchEngine by lazy { OpenCVStitchingEngine() }
+    private val qualityAnalyzer by lazy { PanoramaQualityAnalyzer() }
+    private var stitchJob: Job? = null
 
     private val hasCameraPermission = mutableStateOf(false)
 
@@ -48,8 +55,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sensorEngine = SensorFusionEngine(this)
-        cameraEngine = CameraEngine(this)
-        sessionController = CaptureSessionController(this, cameraEngine, lifecycleScope)
+        cameraController = CameraController(this)
+        coordinator = SynchronizedCaptureCoordinator(
+            context = this,
+            cameraController = cameraController,
+            historyBuffer = sensorEngine.historyBuffer,
+            scope = lifecycleScope
+        )
 
         hasCameraPermission.value = ContextCompat.checkSelfPermission(
             this, Manifest.permission.CAMERA
@@ -74,46 +86,59 @@ class MainActivity : ComponentActivity() {
             }
 
             var route by remember { mutableStateOf(AppRoute.CAPTURE) }
-            var cameraFov by remember { mutableStateOf(CameraFov(58f, 74f)) }
+            var cameraInfo by remember { mutableStateOf<CameraCharacteristicsInfo?>(null) }
+            var stitchProgress by remember { mutableStateOf(StitchingProgress("Preparing...", 0, 0)) }
             var stitchError by remember { mutableStateOf<String?>(null) }
             var stitchedFile by remember { mutableStateOf<File?>(null) }
+            var qualityReport by remember { mutableStateOf<PanoramaQualityReport?>(null) }
 
             val orientation by sensorEngine.orientation.collectAsState()
-            val session by sessionController.state.collectAsState()
+            val uiState by coordinator.uiState.collectAsState()
 
             LaunchedEffect(orientation) {
                 if (route == AppRoute.CAPTURE) {
-                    sessionController.onOrientationUpdate(orientation)
+                    coordinator.onOrientationUpdate(orientation)
                 }
             }
 
             val previewView = remember {
                 PreviewView(this).apply {
-                    cameraEngine.start(
+                    cameraController.initialize(
                         lifecycleOwner = this@MainActivity,
                         previewView = this,
-                        onReady = { fov ->
-                            cameraFov = fov
-                            sessionController.initializeGrid(fov)
+                        onReady = { info ->
+                            cameraInfo = info
+                            coordinator.startNewSession(info)
                         },
-                        onError = { /* logged in CameraEngine */ }
+                        onError = { /* logged in CameraController */ }
                     )
                 }
             }
 
             fun runStitch() {
+                stitchJob?.cancel()
                 route = AppRoute.STITCHING
                 stitchError = null
-                val tiles = session.targets.mapNotNull { it.capturedFile }
+                stitchProgress = StitchingProgress("Initializing...", 0, uiState.progress.capturedCount)
+                val sessionDir = File(filesDir, "sessions/${uiState.sessionId}")
                 val outFile = File(filesDir, "outputs/pano_${System.currentTimeMillis()}.jpg")
-                lifecycleScope.launch {
-                    when (val res = stitchEngine.stitch(tiles, outFile)) {
+
+                stitchJob = lifecycleScope.launch {
+                    when (val res = stitchEngine.stitchSession(
+                        sessionDir = sessionDir,
+                        outputFile = outFile,
+                        frameMetadata = uiState.capturedMetadata,
+                        onProgress = { stitchProgress = it }
+                    )) {
                         is StitchResult.Success -> {
-                            stitchedFile = res.outputFile
+                            stitchProgress = stitchProgress.copy(stage = "Validating Panorama Quality", percent = 96)
+                            qualityReport = qualityAnalyzer.analyze(res.report.outputFile)
+                            stitchedFile = res.report.outputFile
                             route = AppRoute.VIEWER
                         }
                         is StitchResult.Failure -> {
                             stitchError = res.reason
+                            stitchProgress = stitchProgress.copy(warnings = res.warnings)
                         }
                     }
                 }
@@ -123,28 +148,34 @@ class MainActivity : ComponentActivity() {
                 AppRoute.CAPTURE -> CaptureScreen(
                     previewView = previewView,
                     orientation = orientation,
-                    fov = cameraFov,
-                    session = session,
-                    onManualCapture = { sessionController.manualCapture(orientation) },
+                    cameraInfo = cameraInfo,
+                    uiState = uiState,
+                    onManualCapture = { coordinator.manualCapture(orientation) },
                     onTogglePause = {
-                        if (session.isPaused) sessionController.resumeSession()
-                        else sessionController.pauseSession()
+                        if (uiState.isPaused) coordinator.resume() else coordinator.pause()
                     },
-                    onRetakeTarget = { sessionController.retakeTarget(it) },
-                    onReset = { sessionController.resetSession(cameraFov) },
+                    onCalibrateZero = { sensorEngine.calibrateZeroYaw() },
+                    onToggleFloor = { coordinator.setFloorCaptureEnabled(!uiState.inFloorCapture) },
+                    onRetakeTarget = { coordinator.retakeTarget(it) },
+                    onReset = { cameraInfo?.let { coordinator.startNewSession(it) } },
                     onStitch = { runStitch() }
                 )
                 AppRoute.STITCHING -> StitchingScreen(
-                    tileCount = session.capturedCount,
+                    progress = stitchProgress,
                     errorMessage = stitchError,
+                    onCancel = {
+                        stitchJob?.cancel()
+                        route = AppRoute.CAPTURE
+                    },
                     onRetry = { runStitch() },
                     onBackToCapture = { route = AppRoute.CAPTURE }
                 )
                 AppRoute.VIEWER -> stitchedFile?.let { file ->
                     Viewer360Screen(
                         panoramaFile = file,
+                        qualityReport = qualityReport,
                         onBack = {
-                            sessionController.resetSession(cameraFov)
+                            cameraInfo?.let { coordinator.startNewSession(it) }
                             route = AppRoute.CAPTURE
                         }
                     )
@@ -155,6 +186,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        val rot = display?.rotation ?: Surface.ROTATION_0
+        sensorEngine.setDisplayRotation(rot)
         sensorEngine.start()
     }
 
@@ -165,6 +198,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        cameraEngine.shutdown()
+        stitchJob?.cancel()
+        cameraController.shutdown()
     }
 }

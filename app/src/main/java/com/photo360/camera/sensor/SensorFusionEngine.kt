@@ -5,6 +5,10 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.util.Log
+import android.view.Surface
+import com.photo360.camera.geometry.OrientationSample
+import com.photo360.camera.geometry.OrientationTracker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,15 +20,29 @@ data class DeviceOrientation(
     val pitchDeg: Float = 0f,
     val rollDeg: Float = 0f,
     val angularVelocityRadPerSec: Float = 0f,
-    val isStable: Boolean = false
-)
+    val isStable: Boolean = false,
+    val sensorAccuracy: Int = SensorManager.SENSOR_STATUS_UNRELIABLE,
+    val timestampNs: Long = 0L,
+    val quaternion: FloatArray = floatArrayOf(1f, 0f, 0f, 0f)
+) {
+    fun toOrientationSample(): OrientationSample = OrientationSample(
+        yawDeg = yawDeg.toDouble(),
+        pitchDeg = pitchDeg.toDouble(),
+        rollDeg = rollDeg.toDouble(),
+        angularVelocityRadPerSec = angularVelocityRadPerSec.toDouble(),
+        timestampMs = timestampNs / 1_000_000L
+    )
+}
 
 /**
  * Fuses TYPE_ROTATION_VECTOR, TYPE_GYROSCOPE, and TYPE_ACCELEROMETER into
- * camera-space spherical coordinates (yaw [0, 360), pitch [-90, 90], roll)
- * plus a real-time motion-stability flag.
+ * CaptureGeometryEngine-compatible spherical coordinates (yaw [-180, 180), pitch [-90, 90], roll),
+ * with screen rotation compensation, yaw calibration, accuracy monitoring, and timestamp buffering.
  */
-class SensorFusionEngine(context: Context) : SensorEventListener {
+class SensorFusionEngine(
+    context: Context,
+    val historyBuffer: OrientationHistoryBuffer = OrientationHistoryBuffer()
+) : SensorEventListener {
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val rotationSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
@@ -37,24 +55,41 @@ class SensorFusionEngine(context: Context) : SensorEventListener {
     private val rotationMatrix = FloatArray(9)
     private val remappedMatrix = FloatArray(9)
     private val orientationAngles = FloatArray(3)
+    private val quaternion = FloatArray(4)
 
+    @Volatile
+    private var displayRotation: Int = Surface.ROTATION_0
+
+    @Volatile
+    private var yawCalibrationOffsetDeg: Double = 0.0
+
+    private var rawYawDeg: Double = 0.0
     private var latestAngularVel = 0f
     private var latestAccelDelta = 0f
     private var lastAccelMag = 9.81f
+    private var currentAccuracy = SensorManager.SENSOR_STATUS_ACCURACY_MEDIUM
 
     fun hasRequiredSensors(): Boolean =
         rotationSensor != null && gyroSensor != null && accelSensor != null
 
+    fun setDisplayRotation(rotation: Int) {
+        displayRotation = rotation
+    }
+
+    fun calibrateZeroYaw() {
+        yawCalibrationOffsetDeg = rawYawDeg
+        Log.i(TAG, "Calibrated zero yaw offset to $yawCalibrationOffsetDeg deg")
+    }
+
+    fun resetCalibration() {
+        yawCalibrationOffsetDeg = 0.0
+    }
+
     fun start() {
-        rotationSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
-        gyroSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
-        accelSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
+        historyBuffer.clear()
+        rotationSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        gyroSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        accelSensor?.let { sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
     }
 
     fun stop() {
@@ -78,38 +113,71 @@ class SensorFusionEngine(context: Context) : SensorEventListener {
                 lastAccelMag = mag
             }
             Sensor.TYPE_ROTATION_VECTOR -> {
+                SensorManager.getQuaternionFromVector(quaternion, event.values)
                 SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-                // Remap so phone held upright in portrait maps camera Z-axis forward
-                SensorManager.remapCoordinateSystem(
-                    rotationMatrix,
-                    SensorManager.AXIS_X,
-                    SensorManager.AXIS_Z,
-                    remappedMatrix
-                )
+                remapForDisplayRotation(displayRotation, rotationMatrix, remappedMatrix)
                 SensorManager.getOrientation(remappedMatrix, orientationAngles)
 
-                val yawDeg = ((Math.toDegrees(orientationAngles[0].toDouble()).toFloat() % 360f) + 360f) % 360f
-                val pitchDeg = -Math.toDegrees(orientationAngles[1].toDouble()).toFloat().coerceIn(-90f, 90f)
-                val rollDeg = Math.toDegrees(orientationAngles[2].toDouble()).toFloat()
+                rawYawDeg = Math.toDegrees(orientationAngles[0].toDouble())
+                val calibratedYaw = OrientationHistoryBuffer.normalizeYaw180(rawYawDeg - yawCalibrationOffsetDeg)
+                val pitchDeg = (-Math.toDegrees(orientationAngles[1].toDouble())).coerceIn(-90.0, 90.0)
+                val rollDeg = OrientationHistoryBuffer.normalizeYaw180(Math.toDegrees(orientationAngles[2].toDouble()))
 
                 val stable = latestAngularVel < STABILITY_GYRO_THRESHOLD &&
                     latestAccelDelta < STABILITY_ACCEL_THRESHOLD
 
-                _orientation.value = DeviceOrientation(
-                    yawDeg = yawDeg,
+                val sample = OrientationSample(
+                    yawDeg = calibratedYaw,
                     pitchDeg = pitchDeg,
                     rollDeg = rollDeg,
+                    angularVelocityRadPerSec = latestAngularVel.toDouble(),
+                    timestampMs = event.timestamp / 1_000_000L
+                )
+                historyBuffer.record(TimestampedOrientation(event.timestamp, sample, quaternion.clone()))
+
+                _orientation.value = DeviceOrientation(
+                    yawDeg = calibratedYaw.toFloat(),
+                    pitchDeg = pitchDeg.toFloat(),
+                    rollDeg = rollDeg.toFloat(),
                     angularVelocityRadPerSec = latestAngularVel,
-                    isStable = stable
+                    isStable = stable,
+                    sensorAccuracy = currentAccuracy,
+                    timestampNs = event.timestamp,
+                    quaternion = quaternion.clone()
                 )
             }
         }
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        if (sensor?.type == Sensor.TYPE_ROTATION_VECTOR) {
+            currentAccuracy = accuracy
+            if (accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE) {
+                Log.w(TAG, "Rotation vector accuracy unreliable; compass figure-8 calibration recommended.")
+            }
+        }
+    }
 
     companion object {
+        private const val TAG = "SensorFusionEngine"
         private const val STABILITY_GYRO_THRESHOLD = 0.16f // rad/s
-        private const val STABILITY_ACCEL_THRESHOLD = 0.35f // m/s^2 jitter
+        private const val STABILITY_ACCEL_THRESHOLD = 0.35f // m/s^2
+
+        fun remapForDisplayRotation(rotation: Int, inR: FloatArray, outR: FloatArray) {
+            when (rotation) {
+                Surface.ROTATION_90 -> SensorManager.remapCoordinateSystem(
+                    inR, SensorManager.AXIS_Z, SensorManager.AXIS_MINUS_X, outR
+                )
+                Surface.ROTATION_180 -> SensorManager.remapCoordinateSystem(
+                    inR, SensorManager.AXIS_MINUS_X, SensorManager.AXIS_MINUS_Z, outR
+                )
+                Surface.ROTATION_270 -> SensorManager.remapCoordinateSystem(
+                    inR, SensorManager.AXIS_MINUS_Z, SensorManager.AXIS_X, outR
+                )
+                else -> SensorManager.remapCoordinateSystem(
+                    inR, SensorManager.AXIS_X, SensorManager.AXIS_Z, outR
+                )
+            }
+        }
     }
 }
